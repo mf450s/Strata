@@ -441,6 +441,7 @@ public:
                 }
                 StepBatch sub;
                 sub.capture_taps = batch.capture_taps;
+                sub.readout_only = batch.readout_only;
                 sub.img_embeds = batch.img_embeds;
                 int sub_want = 0;
                 for (int i = 0; i < take; ++i) {
@@ -518,6 +519,7 @@ public:
                 const int take = std::min(runner_.max_batch, batch.n_tokens - off);
                 StepBatch sub;
                 sub.capture_taps = batch.capture_taps;
+                sub.readout_only = batch.readout_only;
                 sub.img_embeds = batch.img_embeds;
                 for (int i = 0; i < take; ++i) {
                     const int k = off + i;
@@ -979,7 +981,7 @@ private:
         st.slot_ids = batch.slot_ids;
         st.pos = batch.pos;
         st.tok_ids = batch.token_ids;
-        st.capture_taps = batch.capture_taps || runner_.use_dflash2;
+        st.capture_taps = !batch.readout_only && (batch.capture_taps || runner_.use_dflash2);
         if (st.M > 1 && st.M <= 8) {
             bool same_slot = true;
             for (int m = 1; m < st.M; ++m) if (st.slot_ids[m] != st.slot_ids[0]) { same_slot = false; break; }

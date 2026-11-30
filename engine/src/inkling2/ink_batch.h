@@ -479,6 +479,7 @@ struct StepBatch {
     const float* img_embeds = nullptr;  // [n_img_rows, hidden] (bypasses embed_norm!)
     std::vector<uint8_t> want_logits; // [n_tokens] 1 if logits row should be written to logits_out
     bool capture_taps = false;        // 1 to capture DSpark taps [5, 23, 41, 48] into slot state
+    bool readout_only = false;        // explicit no-drafter prefill (also suppresses a backend's implicit tap capture)
 
     void clear() {
         n_tokens = 0;
@@ -489,6 +490,7 @@ struct StepBatch {
         want_logits.clear();
         img_embeds = nullptr;
         capture_taps = false;
+        readout_only = false;
     }
 
     void push(int32_t slot, int32_t position, int32_t tok, bool logits, int32_t img_idx = -1) {
