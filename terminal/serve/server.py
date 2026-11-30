@@ -5,6 +5,7 @@
 
 Endpoints: POST /v1/chat/completions (OpenAI, stream and non-stream), POST /v1/messages (Anthropic, stream and
 non-stream), GET /v1/models, GET /models, GET /props, GET /slots, GET /health, GET /mcp. One sequence at a time behind a FIFO (plan: one resident sequence).
+POST /v1/systemone (Inkling with readout=1) scores fixed labels without generating tokens; see docs/SYSTEMONE.md.
 Image generation (optional, when the config has an "images" section): POST /v1/images/generations (OpenAI's shape,
 plus seed and steps) runs stable-diffusion.cpp's sd-cli for Qwen-Image-2.1-Turbo, one job at a time on the GPU the
 text engine uses (serve/images.py).
@@ -335,6 +336,7 @@ from serve import hy4_kind  # noqa: E402
 from serve import hy4_dialect  # noqa: E402
 from serve import inkling_kind  # noqa: E402
 from serve import inkling_dialect  # noqa: E402
+from serve import systemone  # noqa: E402
 from serve.webfiles import subtree_file as web_subtree_file  # noqa: E402
 from strata_control import engine_component  # noqa: E402
 from strata_control import tls  # noqa: E402
@@ -1112,7 +1114,7 @@ class StrataEngine:
                 if sample is not None and self.proc is proc:
                     self.terminal_stage_sample = {**sample, "observed_monotonic": time.monotonic()}
                 continue
-            if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
+            if line.startswith(("BT ", "BDONE ", "BREAD ", "BREADERR ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     b = int(line.split()[1])
                     if 0 <= b < len(slot_q) and not slot_busy[b]:
@@ -2735,6 +2737,11 @@ class StrataEngine:
                          "generated": r["generated"], "elapsed_s": round(now - r["started"], 1),
                          "tok_s": round(r["generated"] / max(1e-6, now - ft), 1) if ft else None})
         return view
+
+    def readout(self, ids, label_ids, cancel):
+        """Prefill-only label logits; the existing process and slot scheduler own all weights."""
+        from serve.inkling_readout import readout
+        return readout(self, ids, label_ids, cancel)
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, prefill_only=False):
         """Yields token ids, and None as a heartbeat every 10 s while the engine is quiet (reading a long prompt):
@@ -8013,7 +8020,7 @@ def make_handler(svc: Service):
                 return
             reserved = False
             try:
-                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+                if path in ("/v1/chat/completions", "/v1/messages", "/v1/responses", "/v1/systemone"):
                     reserved = svc.reserve_inference()
                     if reserved is None:
                         error = {"type": "server_error", "code": "server_draining",
@@ -8088,7 +8095,15 @@ def make_handler(svc: Service):
                                        if path == "/v1/responses" else {"error": model_err})
                             return
                     self.record = svc.begin_request(path, req)
-                if path == "/v1/responses":
+                if path == "/v1/systemone":
+                    self.record = svc.begin_request(path, req)
+                    cancel = threading.Event()
+                    self._watch_client(cancel)
+                    from serve.systemone_service import run as run_systemone
+                    result = run_systemone(svc, req, cancel)
+                    self._note(response=result)
+                    self._json(200, result)
+                elif path == "/v1/responses":
                     self._responses(req)
                 elif path.startswith("/slots/"):
                     query = parse_qs(self.path.partition("?")[2])
@@ -8109,6 +8124,13 @@ def make_handler(svc: Service):
                     self._images(req)
                 else:
                     self._json(404, {"error": {"message": "not found"}})
+            except systemone.SystemOneModelError as e:
+                self._json(404, {"error": {"type": "invalid_request_error", "code": "model_not_found",
+                                          "param": "model", "message": str(e)}})
+            except systemone.SystemOneUnsupported as e:
+                self._json(503, {"error": {"type": "server_error", "code": "systemone_not_supported", "message": str(e)}})
+            except systemone.SystemOneReadoutError as e:
+                self._json(502, {"error": {"type": "server_error", "code": "systemone_readout_failed", "message": str(e)}})
             except EngineNonFinite as e:                    # #879, twice: not the request's fault
                 print(f"[strata] 503: {e}", flush=True)
                 self._json(503, responses_error_body(str(e), "server_error") if path == "/v1/responses"

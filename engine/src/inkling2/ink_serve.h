@@ -1,5 +1,5 @@
 // engine/src/inkling2/ink_serve.h - Continuous-Batching (1..64 slots) `--serve` Protocol Engine for strata-inkling
-// Speaks Strata's native line protocol (INFO / READY / GEN / BGEN / BCO / STOP / BSTOP / BYIELD / QUIT -> PP / T / DONE / BADM / BT / BDONE / BCOK / IMG / ERR)
+// Speaks Strata's native line protocol (INFO / READY / GEN / BGEN / BDECIDE / BCO / STOP / BSTOP / BYIELD / QUIT -> PP / T / DONE / BADM / BT / BREAD / BREADERR / BDONE / BCOK / IMG / ERR)
 // PLUS extended protocol commands (HELLO / GENERATE <req_id> / CANCEL <req_id> / STATS) on the same non-blocking stdin loop.
 // MIT License - Copyright (c) 2026 Strata contributors
 #pragma once
@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <deque>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -128,12 +129,18 @@ inline int32_t ink_sample_top(const float* tv, const int* ti, int K, const Sampl
 // Sampling from a candidate row (ink2::CandRows, `cand` = the row's kInkCandidates entries).  Only for a slot without penalties:
 // a penalty changes logits anywhere in the row before the best are picked, so such a slot needs its full row.
 inline int32_t sample_candidates(const float* cv, const int32_t* ci, int V, const SampleOpts& s, std::mt19937_64& rng) {
+#ifdef INKLING_TEST_SAMPLE_PROBE
+    INKLING_TEST_SAMPLE_PROBE();
+#endif
     if (s.greedy()) return ci[0];
     const int K = std::min(std::max(1, s.top_k), std::min(V, 128));
     return ink_sample_top(cv, ci, K, s, rng);
 }
 
 inline int32_t sample_logits(float* lg, int V, const SampleOpts& s, const std::vector<int32_t>& hist, std::mt19937_64& rng) {
+#ifdef INKLING_TEST_SAMPLE_PROBE
+    INKLING_TEST_SAMPLE_PROBE();
+#endif
     if (s.penalties() && s.last_n > 0) {
         size_t start = static_cast<size_t>(std::max(0, s.pen_from));
         if (hist.size() > start) {
@@ -275,7 +282,7 @@ inline bool detect_repetition_loop(const std::vector<int32_t>& gen_ids) noexcept
 }
 
 struct ParsedGen {
-    std::string cmd;      // GEN, BGEN, GENERATE
+    std::string cmd;      // GEN, BGEN, GENERATE, BDECIDE
     int slot = 0;         // for BGEN <slot> ...
     std::string req_id;   // for GENERATE <req_id> ...
     int max_new = 128;
@@ -286,7 +293,48 @@ struct ParsedGen {
     bool prefill_only = false;
     bool slot_read = false;
     bool no_ckpt = false; // ckpt=0: save no prompt-end checkpoint for this request and keep the slot's (a continuation pass)
+    std::vector<int32_t> readout_ids;  // BDECIDE only: ordered labels, never sampling options
 };
+
+// BDECIDE has a separate grammar: chat's max_new / sampling fields cannot turn a readout into generation.
+inline bool parse_readout_cmd(const std::vector<std::string>& w, ParsedGen& r, std::string& err) {
+    if (w.size() != 5) { err = "expected: BDECIDE <slot> <request_id> <label_ids> <prompt_ids>"; return false; }
+    char* end = nullptr;
+    const long slot = std::strtol(w[1].c_str(), &end, 10);
+    if (end == w[1].c_str() || *end || slot < 0 || slot >= kMaxParallelSlots) { err = "bad readout slot"; return false; }
+    if (w[2].empty() || w[2].size() > 64 || !std::all_of(w[2].begin(), w[2].end(), [](unsigned char ch) {
+            return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                   (ch >= '0' && ch <= '9') || ch == '-' || ch == '_';
+        })) { err = "bad readout request id"; return false; }
+    auto strict_ids = [&](const std::string& text, std::vector<int32_t>& ids, size_t limit) {
+        size_t off = 0;
+        while (off < text.size()) {
+            if (ids.size() >= limit) return false;
+            if (text[off] < '0' || text[off] > '9') return false;
+            char* next = nullptr;
+            const long long n = std::strtoll(text.c_str() + off, &next, 10);
+            if (n < 0 || n > INT32_MAX) return false;
+            ids.push_back(static_cast<int32_t>(n));
+            off = static_cast<size_t>(next - text.c_str());
+            if (off == text.size()) return true;
+            if (text[off++] != ',' || off == text.size()) return false;
+        }
+        return false;
+    };
+    if (!strict_ids(w[3], r.readout_ids, 16) || r.readout_ids.size() < 2) {
+        err = "readout needs 2..16 label token ids"; return false;
+    }
+    for (size_t i = 0; i < r.readout_ids.size(); ++i)
+        if (std::find(r.readout_ids.begin(), r.readout_ids.begin() + i, r.readout_ids[i]) != r.readout_ids.begin() + i) {
+            err = "duplicate readout label token id"; return false;
+        }
+    if (!strict_ids(w[4], r.ids, INT32_MAX)) { err = "bad readout prompt token ids"; return false; }
+    r.slot = static_cast<int>(slot);
+    r.req_id = w[2];
+    r.max_new = 0;
+    r.slot_read = true;
+    return true;
+}
 
 inline bool parse_id_list(const std::string& s, std::vector<int32_t>& out, std::string& err) {
     out.clear();
@@ -317,6 +365,7 @@ inline bool parse_gen_cmd(const std::string& line, ParsedGen& r, std::string& er
     }
     if (w.empty()) return false;
     r.cmd = w[0];
+    if (r.cmd == "BDECIDE") return parse_readout_cmd(w, r, err);
     size_t arg_idx = 1;
     if (r.cmd == "BGEN") {
         if (w.size() < 4) { err = "expected: BGEN <slot> <max_new> [k=v ...] <ids>"; return false; }
@@ -497,6 +546,9 @@ struct ActiveReq {
     bool cancelled = false;
     bool admitted = false;
     bool slot_read = false;
+    std::vector<int32_t> readout_ids;
+    bool backbone_only_cache = false; // readout does not update drafter state; chat must not resume that stale state
+    double readout_ms = 0.0;
     // STRATA_INK_SPEC=adapt governor state (measurement experiment, see run_serve_loop)
     int gov_plain_left = 0;    // plain decode steps still to run before the next speculative probe
     int gov_calib_left = 0;    // plain steps to run first to learn what one plain step costs
@@ -551,6 +603,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     int min_slot_chunk = backend.min_prefill_tokens_per_slot();
     if (const char* e = std::getenv("STRATA_INK_PREFILL_MIN_SLOT"); e && *e) min_slot_chunk = std::max(0, std::atoi(e));
     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
+    const bool draft_loaded = backend.dspark_ready(); // some backends also ingest taps implicitly when a drafter exists
     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
     const char* spec_env = std::getenv("STRATA_INK_SPEC");
     const bool spec_tree = !(spec_env && std::string(spec_env) == "block");
@@ -615,7 +668,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (kd == KvDtype::K8V4)     return "k8v4";
         return "fp16";
     }();
-    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s",
+    proto("INFO engine=strata-inkling-%s arch=inkling2_loop backend=%s model=%s layers=%d visits=%d vocab=%d chunk=%d batch_slots=%d slot_read=1 shared_prefix=%d kv_dtype=%s drafter=%s drafting=%s images=%d image_pad=%d parallel=%d ckpt_key=1 vision_reader=%s readout=1",
           cfg.version.c_str(), backend.backend_name(), base.c_str(), c.n_phys, c.n_visits, V, chunk_sz,
           P, backend.supports_shared_checkpoint() ? 1 : 0, kv_str,
           (mf.m.dspark.present || backend.dspark_ready()) ? "dspark" : "none",
@@ -634,6 +687,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
 
     auto finish_req = [&](ActiveReq& rq, const char* reason) {
         const double dec_ms = (rq.decode_t0 > 0.0) ? (now_s() - rq.decode_t0) * 1000.0 : 0.0;
+        if (!rq.readout_ids.empty() && std::string(reason) != "readout") {
+            // A cancelled or failed forward may have advanced only part of the backend's recurrent
+            // state. Do not let the next request reuse a host prefix that no longer describes it.
+            rq.cached_prefix.clear();
+            rq.prompt_ckpt_prefix.clear();
+            rq.shared_prefix.clear();
+            backend.reset_slot(rq.slot);
+        }
+        if (!rq.readout_ids.empty() && std::string(reason) != "readout" && std::string(reason) != "cancel")
+            proto("BREADERR %d %s %s", rq.slot, rq.req_id.c_str(), reason);
         if (rq.is_solo) {
             // Emit full 9-field DONE line so server.py _parse_done() records drafts_accepted, drafts_offered, reused (#6633, #6627)!
             proto("DONE %d %d %.1f %.1f %s %d %d %d",
@@ -653,7 +716,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             } else {
                 char dstr[64] = "";
                 if (rq.drafts_offered > 0) snprintf(dstr, sizeof(dstr), " drafts=%d:%d", rq.drafts_offered, rq.drafts_accepted);
-                proto("BDONE %d %d %s %.1f read=%.1f%s", rq.slot, rq.generated, reason, dec_ms, rq.prompt_ms, dstr);
+                if (!rq.readout_ids.empty())
+                    proto("BDONE %d 0 %s 0.0 read=%.3f readout=%.3f reused=%d computed=%d", rq.slot, reason,
+                          rq.prompt_ms, rq.readout_ms, rq.reused_tokens, rq.prefill_pos - rq.reused_tokens);
+                else
+                    proto("BDONE %d %d %s %.1f read=%.1f%s", rq.slot, rq.generated, reason, dec_ms, rq.prompt_ms, dstr);
             }
         }
         rq.active = false;
@@ -672,6 +739,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.cancelled = false;
         rq.admitted = false;
         rq.slot_read = pg.slot_read;
+        rq.readout_ids = pg.readout_ids;
+        rq.readout_ms = 0.0;
         rq.drafts_offered = 0;
         rq.drafts_accepted = 0;
         rq.t_start = now_s();
@@ -718,8 +787,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
 
         rq.prompt_len = static_cast<int>(rq.prompt_ids.size());
-        if (rq.prompt_len <= 0 || rq.prompt_len >= eff_max_ctx) {
-            err = "prompt length out of range (1.." + std::to_string(eff_max_ctx - 1) + ")";
+        const int prompt_limit = rq.readout_ids.empty() ? eff_max_ctx - 1 : eff_max_ctx;
+        if (rq.prompt_len <= 0 || rq.prompt_len > prompt_limit) {
+            err = "prompt length out of range (1.." + std::to_string(prompt_limit) + ")";
             rq.active = false;
             return false;
         }
@@ -728,6 +798,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             rq.active = false;
             return false;
         }
+        if (draft_loaded && rq.readout_ids.empty() && rq.backbone_only_cache) {
+            // Only sequence caches are reset. The one backend and its loaded weights remain alive.
+            // A readout skipped drafter ingestion, so its KV cannot safely seed a later speculative chat.
+            backend.reset_slot(rq.slot);
+            rq.cached_prefix.clear();
+            rq.prompt_ckpt_prefix.clear();
+            rq.shared_prefix.clear();
+        }
+        rq.backbone_only_cache = !rq.readout_ids.empty();
         // Prefix reuse check (#6627): prefer full cached_prefix match, else restore prompt-end checkpoint!
         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
@@ -790,7 +869,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         rq.ckpt_pending = (pg.images.empty() && !pg.no_ckpt && rq.prompt_len >= 16 && reuse < rq.ckpt_at);
         rq.prefill_pos = reuse;
         rq.cur_pos = reuse;
-        backend.hint_prompt_len(rq.slot, rq.prompt_len);
+        if (rq.readout_ids.empty()) backend.hint_prompt_len(rq.slot, rq.prompt_len);
         rq.hist = rq.prompt_ids;
         rq.next_tok = -1;
         rq.gov_plain_left = 0; rq.gov_win_steps = 0; rq.gov_win_emit = 0; rq.gov_gain = -1.0;
@@ -857,7 +936,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             }
             return true;
         }
-        if (line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0 || line.rfind("GENERATE ", 0) == 0) {
+        if (line.rfind("GEN ", 0) == 0 || line.rfind("BGEN ", 0) == 0 || line.rfind("GENERATE ", 0) == 0 || line.rfind("BDECIDE ", 0) == 0) {
             ParsedGen pg;
             std::string perr;
             if (!parse_gen_cmd(line, pg, perr)) {
@@ -881,13 +960,24 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 proto("ERR BGEN: slot %d is busy", pg.slot);
                 return true;
             }
+            // Validate against the real, unpadded LM-head width, before touching any slot state.
+            if (!pg.readout_ids.empty()) {
+                for (int32_t id : pg.readout_ids) if (id < 0 || id >= V) {
+                    proto("ERR readout label outside unpadded vocabulary");
+                    return true;
+                }
+                for (int32_t id : pg.ids) if (id < 0 || id >= V) {
+                    proto("ERR readout prompt token outside unpadded vocabulary");
+                    return true;
+                }
+            }
             if (!prepare_req(pg, reqs[pg.slot], perr)) {
                 proto("ERR %s", perr.c_str());
                 return true;
             }
             if (pg.cmd == "GENERATE") {
                 req_id_to_slot[pg.req_id] = pg.slot;
-            } else if (pg.cmd == "BGEN" && pg.slot_read && pg.max_new > 0) {
+            } else if (pg.cmd == "BDECIDE" || (pg.cmd == "BGEN" && pg.slot_read && pg.max_new > 0)) {
                 // Zero-HoL admission: immediately release server.py control lines so concurrent
                 // HTTP requests 1..64 all prefill and decode together in the coalesced StepBatch!
                 proto("DONE 0 %d 0.0 0.0 admit 0 0 %d", reqs[pg.slot].prompt_len, reqs[pg.slot].reused_tokens);
@@ -910,6 +1000,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
     long admit_step = 0;
     double admit_t_end_prev = now_s();
     double admit_ckpt_ms = 0.0;
+    bool last_readout_step = false;
     while (true) {
         const double admit_t_loop0 = now_s();
         admit_ckpt_ms = 0.0;
@@ -957,7 +1048,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
 
         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
-        if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
+        if (use_dspark && n_active == 1 && reqs[sole_slot].readout_ids.empty() && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
@@ -1146,7 +1237,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             for (int s = 0; s < P; ++s) {
                 auto& rq = reqs[s];
                 if (!rq.active) continue;
-                if (rq.prefill_pos < rq.prompt_len || !rq.s.greedy() || rq.s.penalties() ||
+                if (!rq.readout_ids.empty() || rq.prefill_pos < rq.prompt_len || !rq.s.greedy() || rq.s.penalties() ||
                     rq.s.hold_budget > 0 || rq.generated + 2 > rq.max_new || rq.cur_pos + 8 >= eff_max_ctx) {
                     all_bspec_ok = false;
                     break;
@@ -1208,7 +1299,20 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // 3. Continuous Batched 48-Visit Step across ALL active slots (B = 1..64)!
         // Coalesces chunked-prefill tokens + decode tokens from every active request into ONE StepBatch!
         batch.clear();
-        batch.capture_taps = use_dspark;
+        bool have_readout = false, have_chat = false;
+        for (const auto& rq : reqs) if (rq.active) {
+            if (rq.readout_ids.empty()) have_chat = true;
+            else have_readout = true;
+        }
+        // Tap capture is batch-wide. With a loaded drafter, alternate separate batches so no
+        // decision prompt runs DSpark/DFlash context work and chat keeps its normal drafter.
+        const bool readout_step = have_readout && (!have_chat || !last_readout_step);
+        last_readout_step = readout_step;
+        const auto scheduled = [&](const ActiveReq& rq) {
+            return rq.active && (!draft_loaded || ((!rq.readout_ids.empty()) == readout_step));
+        };
+        batch.capture_taps = use_dspark && !readout_step;
+        batch.readout_only = readout_step && (draft_loaded || !have_chat);
         merged_img_embeds.clear();
         logit_slots.clear();
         int token_budget = std::max(chunk_sz, n_active);
@@ -1225,13 +1329,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         bool c64_prefill_first = false;
         if (backend.batched_dspark_prefill_first() && n_active >= 2) {
             for (int s = 0; s < P; ++s) {
-                if (reqs[s].active && reqs[s].prefill_pos < reqs[s].prompt_len) { c64_prefill_first = true; break; }
+                if (scheduled(reqs[s]) && reqs[s].prefill_pos < reqs[s].prompt_len) { c64_prefill_first = true; break; }
             }
         }
         if (!c64_prefill_first) {
             for (int s = 0; s < P; ++s) {
                 auto& rq = reqs[s];
-                if (!rq.active || rq.prefill_pos < rq.prompt_len) continue;
+                if (!scheduled(rq) || !rq.readout_ids.empty() || rq.prefill_pos < rq.prompt_len) continue;
                 if (rq.cur_pos >= eff_max_ctx) {
                     finish_req(rq, "length");
                     continue;
@@ -1248,7 +1352,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         // Then fill remaining budget with chunked-prefill tokens across prefilling slots (round-robin!)
         if (token_budget > 0) {
             std::vector<int> pf_slots;
-            for (int s = 0; s < P; ++s) if (reqs[s].active && reqs[s].prefill_pos < reqs[s].prompt_len) pf_slots.push_back(s);
+            for (int s = 0; s < P; ++s) if (scheduled(reqs[s]) && reqs[s].prefill_pos < reqs[s].prompt_len) pf_slots.push_back(s);
             if (!pf_slots.empty()) {
                 if (c64_prefill_first) {
                     // Whole-slot sequential prefill (1 full forward_seq per slot instead of 64x M=5 -> 15x faster C64 prefill!)
@@ -1318,10 +1422,19 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         if (!merged_img_embeds.empty()) batch.img_embeds = merged_img_embeds.data();
 
         const int n_want = batch.count_logits();
+        if (static_cast<size_t>(n_want) != logit_slots.size()) {
+            proto("ERR missing logit slot mapping");
+            return 1;
+        }
         // Candidate rows (the 128 best logits of each wanted row, exact) instead of the full 200058-float rows, when the backend can and
         // no wanted slot needs its whole row (a penalty changes logits anywhere in it).  Many slots: 64 rows are 51 MB per step otherwise.
         bool use_cand = cand_ok && n_want > 0 && backend.supports_candidates();
-        for (int wi = 0; use_cand && wi < n_want; ++wi) if (reqs[logit_slots[wi]].s.penalties()) use_cand = false;
+        bool readout_rows = false;
+        for (int wi = 0; wi < n_want; ++wi) {
+            const auto& rq = reqs[logit_slots[wi]];
+            if (!rq.readout_ids.empty()) readout_rows = true;
+            if (rq.s.penalties() || !rq.readout_ids.empty()) use_cand = false;
+        }
         std::string ferr;
         CandRows cand;
         bool fwd_ok = true;
@@ -1335,6 +1448,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
         }
         if (!use_cand) {
             logits_buf.resize(static_cast<size_t>(std::max(1, n_want)) * V);
+            // A missing/short backend row must fail closed instead of returning an old batch's logits.
+            if (readout_rows) std::fill(logits_buf.begin(), logits_buf.end(), std::numeric_limits<float>::quiet_NaN());
             fwd_ok = backend.forward_batch(batch, n_want > 0 ? logits_buf.data() : nullptr, nullptr, ferr);
         }
         if (!fwd_ok) {
@@ -1405,7 +1520,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
             const int s = logit_slots[wi];
             auto& rq = reqs[s];
             float* lg = use_cand ? nullptr : logits_buf.data() + static_cast<size_t>(wi) * V;
-            if (use_cand ? cand.finite[static_cast<size_t>(wi)] == 0 : !finite_logits(lg, V)) {
+            const bool readout = !rq.readout_ids.empty();
+            const bool finite = readout ? (lg && std::all_of(lg, lg + V, [](float z) { return std::isfinite(z); }))
+                                       : (use_cand ? cand.finite[static_cast<size_t>(wi)] != 0 : finite_logits(lg, V));
+            if (!finite) {
                 // Purge poisoned KV/ShortConv state so subsequent retries start clean (#879)!
                 rq.cached_prefix.clear();
                 rq.prompt_ckpt_prefix.clear();
@@ -1413,6 +1531,31 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend& 
                 backend.reset_slot(rq.slot);
                 finish_req(rq, "nonfinite");
                 continue;
+            }
+            if (readout) {
+                if (prefill_fed[s] <= 0 || rq.prefill_pos != rq.prompt_len || rq.generated != 0 || rq.next_tok != -1) {
+                    rq.cached_prefix.clear(); rq.prompt_ckpt_prefix.clear(); rq.shared_prefix.clear();
+                    backend.reset_slot(rq.slot);
+                    finish_req(rq, "readout_state");
+                    continue;
+                }
+                // logits_buf is borrowed by this step only. Copy the small ordered label set before
+                // finish_req releases the slot or any following batch can overwrite the full row.
+                const double readout_t0 = now_s();
+                std::vector<float> values;
+                values.reserve(rq.readout_ids.size());
+                for (int32_t id : rq.readout_ids) values.push_back(lg[id]);
+                std::string csv;
+                for (float value : values) {
+                    char number[32];
+                    std::snprintf(number, sizeof(number), "%.9g", static_cast<double>(value));
+                    if (!csv.empty()) csv += ',';
+                    csv += number;
+                }
+                rq.readout_ms = (now_s() - readout_t0) * 1000.0;
+                proto("BREAD %d %s %s", rq.slot, rq.req_id.c_str(), csv.c_str());
+                finish_req(rq, "readout");
+                continue; // no sampler, generated history, next token, or autoregressive step
             }
             const bool just_finished_prefill = (prefill_fed[s] > 0);
             if (!just_finished_prefill) {
